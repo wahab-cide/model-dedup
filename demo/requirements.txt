@@ -1,0 +1,4 @@
+numpy
+zstandard
+fastcdc
+huggingface_hub
