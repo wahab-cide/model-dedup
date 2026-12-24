@@ -1,4 +1,4 @@
-# model-dedup
+# Deduplicating AI Model Storage
 
 Measures how much of a fine-tuned model is new data once its base model is already stored, at four levels:
 
@@ -6,6 +6,8 @@ Measures how much of a fine-tuned model is new data once its base model is alrea
 - chunk: ~64 KB content-defined chunks, like Hugging Face Xet
 - tensor: SHA-256 of each tensor, like ZipLLM's TensorDedup
 - bit: XOR with the base tensor, then zstd, like ZipLLM's BitX
+
+[Video](https://youtu.be/EKA3eLfmPAI) | [Writeup](writeup/writeup.pdf)
 
 ## Running
 

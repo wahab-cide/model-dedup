@@ -1,0 +1,129 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\title{Deduplicating Fine-Tuned Model Checkpoints:\\Demo Method and Results}
+\author{Abdul Wahab Cide Ali\\CSCI 333 Final Project, Williams College}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This appendix accompanies my explainer video on deduplication for AI model storage. The video follows three systems, Git Large File Storage (LFS), Hugging Face's Xet storage backend, and ZipLLM~\cite{zipllm}, and the demo measures each of their approaches on a real base model and its fine-tune. On \texttt{Qwen2.5-0.5B} and \texttt{Qwen2.5-0.5B-Instruct}, file-level, chunk-level and tensor-level deduplication each save nothing, because full fine-tuning changed every tensor, while XOR delta compression against the base (ZipLLM's BitX) saves 37.7\% of the fine-tune's storage and restores every tensor losslessly. This matches the paper's central finding that exact-match deduplication finds little in fine-tuned models and that storing the difference from the base is what recovers most of the redundancy.
+\end{abstract}
+
+\section{Setup}
+
+Model hubs store many fine-tuned variants of a small number of base models, and ZipLLM reports that fine-tunes make up 99.22\% of model storage on Hugging Face~\cite{zipllm}. A fine-tune is nearly identical to its base model in content but almost never identical byte for byte, which is the case that exact-match deduplication handles worst. The demo asks one question at every level: once the base model is already stored, how many new bytes does the fine-tune cost?
+
+I used \texttt{Qwen/Qwen2.5-0.5B} as the base and \texttt{Qwen/Qwen2.5-0.5B-Instruct}, its instruction-tuned version, as the fine-tune. Each model is a single safetensors file of 988.10\,MB holding 290 tensors stored as BF16 (bfloat16) values, which are 16-bit floats with 1 sign bit, 8 exponent bits and 7 mantissa bits. The script, \texttt{demo/dedup\_levels.py}, reads both files directly, and for each level it records the bytes that would have to be added to a store that already holds the base.
+
+\section{Method}
+
+\paragraph{Level 1, file (Git LFS).} Git LFS replaces each large file in a repository with a pointer that holds the SHA-256 hash of the file's contents, so two files share storage only if their hashes match~\cite{gitlfs}. The script hashes every file of both models with SHA-256 and counts a fine-tune file as free only when its hash equals the hash of a base file. To show how fragile this is, it also hashes the base file a second time with the lowest bit of its middle byte flipped in memory.
+
+\paragraph{Level 2, chunk (Xet).} Xet splits files into content-defined chunks with an average size of about 64\,KB and stores each unique chunk once~\cite{hf-chunks,hf-blocks,hf-xet}. Content-defined chunking, introduced in LBFS~\cite{lbfs}, places a boundary wherever a rolling hash over a small window of bytes matches a pattern, so boundaries depend on local content rather than on file offsets, and an insertion only disturbs the chunks near it. The script runs FastCDC~\cite{fastcdc} through the \texttt{fastcdc} Python package with an average chunk size of 64\,KB, a minimum of 16\,KB and a maximum of 256\,KB, hashes each chunk with SHA-256, and builds a set of the base's chunk hashes that plays the role of the fingerprint index. Each fine-tune chunk whose hash is already in the set is counted as shared, and every other chunk is counted as new.
+
+\paragraph{Level 3, tensor (ZipLLM TensorDedup).} A safetensors file starts with an 8-byte length followed by a JSON header that gives every tensor's name, data type, shape and byte offsets~\cite{safetensors}. ZipLLM uses these offsets to deduplicate whole tensors instead of byte ranges~\cite{zipllm}. The script parses the header of each model, hashes every tensor's bytes with SHA-256, and counts a fine-tune tensor as free when its hash matches any base tensor. The stored size at this level is the fine-tune's header plus every tensor that has no match.
+
+\paragraph{Level 4, bit (ZipLLM BitX).} For every tensor that TensorDedup could not remove, BitX takes the bitwise XOR of the fine-tuned tensor with the base tensor of the same name, then compresses the result~\cite{zipllm}. Bits that fine-tuning did not change become 0, so the XOR is mostly zeros and compresses far better than the weights themselves. The script compresses each XOR with Zstandard (zstd)~\cite{zstd} at level 3, and as a baseline it also compresses each fine-tuned tensor on its own at the same level, so that the gain from the base can be separated from the gain from plain compression. While computing the XOR it counts the differing bits, which gives the fraction of zero bits and the bit distance, defined as the average number of differing bits per weight, and it breaks the flips down by bit position. Finally, it decompresses each delta, XORs it with the base tensor, and checks that the SHA-256 of the result equals that of the original fine-tuned tensor, which confirms the scheme is lossless.
+
+\section{Results}
+
+Table~\ref{tab:results} gives the new storage the fine-tune needs at each level, and Table~\ref{tab:paper} compares the savings with ZipLLM's measurements over 3,048 repositories (43\,TB)~\cite{zipllm}. The run took one file, 290 tensors and two 988.10\,MB models, and a second clean run produced identical numbers.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llrr}
+\toprule
+Level & System & New bytes for the fine-tune & Saved \\
+\midrule
+1, file & Git LFS & 988.10 MB & 0.0\% \\
+2, chunk & Xet (FastCDC, 64 KB) & 988.10 MB & 0.0\% \\
+3, tensor & TensorDedup & 988.10 MB & 0.0\% \\
+-- & zstd per tensor, no base & 769.45 MB & 22.1\% \\
+4, bit & TensorDedup + BitX & 615.74 MB & 37.7\% \\
+\bottomrule
+\end{tabular}
+\caption{New storage needed for \texttt{Qwen2.5-0.5B-Instruct} once \texttt{Qwen2.5-0.5B} is stored.}
+\label{tab:results}
+\end{table}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrr}
+\toprule
+Method & ZipLLM (3,048 repos) & This demo (one pair) \\
+\midrule
+File-level dedup & 3.2\% & 0.0\% \\
+Chunk-level dedup (FastCDC) & 14.8\% & 0.0\% \\
+TensorDedup & 8.3\% & 0.0\% \\
+TensorDedup + BitX & 54.1\% & 37.7\% \\
+\bottomrule
+\end{tabular}
+\caption{Storage saved, compared with the ZipLLM paper.}
+\label{tab:paper}
+\end{table}
+
+At the file level the two hashes differ, so Git LFS would store the fine-tune in full, and flipping a single bit in the middle of the 988\,MB base file produced an unrelated SHA-256 digest. At the chunk level FastCDC cut the base into 15,112 chunks and the fine-tune into 14,934, and none of the fine-tune's chunks matched a base chunk. At the tensor level none of the 290 tensors was identical to its base tensor.
+
+At the bit level, 76.8\% of the XOR bits were zero and the bit distance was 3.71 bits per weight, which falls inside the range of 3.5 to 6 that ZipLLM reports for models in the same family~\cite{zipllm}. Figure~\ref{fig:bits} shows how often each bit position differs. The sign bit differs in 3\% of weights and the four highest exponent bits almost never differ (under 0.001\% of weights for the top three and 0.3\% for the fourth), while the flip rate climbs through the low exponent bits and reaches about 50\% in the low mantissa bits, which is what random bits would give. Compressing the XOR deltas took about 13.4 seconds, and all 290 tensors were restored from the base and their deltas byte for byte.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=9pt, width=0.95\textwidth, height=5.2cm,
+  ymin=0, ymax=60, ylabel={Weights where the bit differs (\%)},
+  symbolic x coords={s,e7,e6,e5,e4,e3,e2,e1,e0,m6,m5,m4,m3,m2,m1,m0},
+  xtick=data, xticklabel style={font=\small},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  enlarge x limits=0.04, axis lines*=left, ymajorgrids
+]
+\addplot[fill=gray!60, draw=gray!80] coordinates {
+ (s,3) (e7,0) (e6,0) (e5,0) (e4,0) (e3,5) (e2,8) (e1,13) (e0,21)
+ (m6,31) (m5,41) (m4,48) (m3,50) (m2,50) (m1,50) (m0,50)};
+\end{axis}
+\end{tikzpicture}
+\caption{Flip rate by bit position across all 290 tensors, from the sign bit (s) through the exponent bits (e7 highest to e0) and the mantissa bits (m6 highest to m0).}
+\label{fig:bits}
+\end{figure}
+
+\section{Discussion}
+
+The three exact-match levels all save nothing for the same reason, which is that full fine-tuning updates every weight a little. A 64\,KB chunk holds about 32,768 BF16 weights and is shared only if every one of them is unchanged, so if each weight survived fine-tuning with probability $p$, a whole chunk would survive with probability $p^{32768}$. Even with $p = 0.999$ this is about $e^{-32.8} \approx 6 \times 10^{-15}$, and in this pair $p$ is far lower, so no chunk survives. A tensor is an even larger unit, so tensor-level matching fails as well. Content-defined chunking solves the problem of shifted bytes, but it cannot help when the bytes themselves have changed.
+
+BitX works because it measures how two tensors differ instead of whether they are equal. Fine-tuning moves each weight by a small amount relative to its magnitude, so the sign and the high exponent bits rarely change and most of the changes land in the low exponent and mantissa bits, which is the pattern in Figure~\ref{fig:bits}. The high bits of each XORed weight are therefore almost always zero, which makes the data predictable enough for zstd to compress well, and plain zstd on the fine-tune alone cannot exploit this because it has no access to the base. The low mantissa bits that flip about half the time are effectively random, and no compressor can shrink them, which is why the saving stops at 37.7\% rather than approaching 100\%.
+
+The demo's numbers are lower than the paper's because it covers a single fully fine-tuned pair. ZipLLM's 54.1\% comes from thousands of repositories where some files and tensors really are exact copies, for example layers that were frozen during fine-tuning, and where many models share the same base. A natural next step is to repeat the measurement on a fine-tune made with LoRA or with frozen layers, where tensor-level and chunk-level deduplication should find real savings, to contrast with the full fine-tune measured here.
+
+\section{Reproducing the results}
+
+The demo requires Python with \texttt{numpy}, \texttt{zstandard}, \texttt{fastcdc} and \texttt{huggingface\_hub}, listed in \texttt{demo/requirements.txt}. Running
+\begin{center}
+\texttt{python demo/dedup\_levels.py -{}-base Qwen/Qwen2.5-0.5B -{}-finetune Qwen/Qwen2.5-0.5B-Instruct}
+\end{center}
+downloads both models from the Hugging Face Hub, runs the four levels with the lossless restore check, and writes the numbers above to \texttt{results.json}. The options \texttt{-{}-chunk-kb} and \texttt{-{}-zstd-level} change the average chunk size and the compression level.
+
+\begin{thebibliography}{9}
+\bibitem{zipllm} Z. Wang, Z. Lan, X. Su, J. Yang, and Y. Cheng. ZipLLM: Efficient LLM Storage via Model-Aware Synergistic Data Deduplication and Compression. In \emph{USENIX NSDI '26}, 2026. \url{https://arxiv.org/abs/2505.06252}
+\bibitem{hf-chunks} Hugging Face. From Files to Chunks: Improving Hugging Face Storage Efficiency. \url{https://huggingface.co/blog/from-files-to-chunks}
+\bibitem{hf-blocks} Hugging Face. From Chunks to Blocks: Accelerating Uploads and Downloads on the Hub. \url{https://huggingface.co/blog/from-chunks-to-blocks}
+\bibitem{hf-xet} Hugging Face Hub documentation. Xet: our Storage Backend. \url{https://huggingface.co/docs/hub/xet/overview}
+\bibitem{gitlfs} Git Large File Storage. \url{https://git-lfs.com}
+\bibitem{lbfs} A. Muthitacharoen, B. Chen, and D. Mazi\`eres. A Low-bandwidth Network File System. In \emph{SOSP '01}, 2001.
+\bibitem{fastcdc} W. Xia, Y. Zhou, H. Jiang, D. Feng, Y. Hua, Y. Hu, Q. Liu, and Y. Zhang. FastCDC: A Fast and Efficient Content-Defined Chunking Approach for Data Deduplication. In \emph{USENIX ATC '16}, 2016.
+\bibitem{safetensors} Hugging Face. safetensors documentation. \url{https://huggingface.co/docs/safetensors}
+\bibitem{zstd} Y. Collet and M. Kucherawy. Zstandard Compression and the `application/zstd' Media Type. RFC 8878, 2021.
+\end{thebibliography}
+
+\end{document}
